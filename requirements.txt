@@ -1,3 +1,6 @@
-streamlit
-torch
-transformers
+# Streamlit Community Cloud — phishing website screenshot classifier
+streamlit>=1.28.0,<2
+transformers>=4.40.0,<5
+torch>=2.1.0,<3
+torchvision>=0.16.0,<1
+Pillow>=10.0.0,<12
