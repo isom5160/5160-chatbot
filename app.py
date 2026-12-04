@@ -13,7 +13,7 @@ Streamlit Community Cloud settings (Advanced settings):
     HF_TOKEN belongs in Cloud secrets only, never in a public file.
 """
 
-from __future__ import annotations
+# from __future__ import annotations
 
 from pathlib import Path
 
