@@ -1,4 +1,11 @@
 # ISOM5160 Homework 3 — Streamlit app (Python 3.12, CPU only)
+#
+# IMPORTANT — the app must run on Python 3.12 in Streamlit Community Cloud:
+#   New app      -> "Advanced settings" -> Python version: 3.12
+#   Existing app -> "Manage app" -> Settings -> Python version: 3.12 -> Save
+# On Python 3.13/3.14 these pins cannot install (torch 2.3.1 has no wheels for
+# those versions), and the Cloud shows "Error installing requirements".
+#
 #   python -m venv .venv
 #   .venv\Scripts\activate            (Windows)
 #   source .venv/bin/activate         (macOS/Linux)
@@ -6,7 +13,6 @@
 #   streamlit run app.py
 #
 # Versions pinned to the set tested for this suggested answer (4 December 2026).
-# Streamlit Community Cloud installs this file when the app is deployed.
 
 # CPU-only PyTorch wheel: keeps the Community Cloud build small and fast.
 --extra-index-url https://download.pytorch.org/whl/cpu
