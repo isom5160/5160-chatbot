@@ -1,343 +1,247 @@
-#!/usr/bin/env python3
-"""Streamlit app for web-attack detection from request or log-like text.
+"""Streamlit application for ISOM5160 Homework 3 — web-attack detection.
 
-The app loads a fine-tuned text classifier - preferably from a Hub
-repository id that the instructor fills in after upload, otherwise from
-the local folder written by finetune.py - and returns a label with a
-confidence percentage for pasted request or log-like text.
+The app loads a fine-tuned model from the Hugging Face Hub and classifies
+request or log-like text as a likely attack payload or a benign request.
+It is a teaching prototype, not a production security control.
 
-Streamlit Community Cloud settings (Advanced settings):
-    Python version: 3.12
-    pipeline() must use device="cpu" and
-        model_kwargs={"low_cpu_mem_usage": False}
-    HF_TOKEN belongs in Cloud secrets only, never in a public file.
+Run locally:   streamlit run app.py
+Deploy:        Streamlit Community Cloud, Python 3.12, HF_TOKEN in secrets.
+
+Patch v1.0 · ISOM5160 Homework 3 suggested answer · Instructor and TA use only.
 """
 
-# from __future__ import annotations
+from __future__ import annotations
 
-from pathlib import Path
+import logging
+import os
+from typing import Any
 
 import streamlit as st
 from transformers import pipeline
 
-PATCH_NUMBER = "Patch v1"
+PATCH = "Patch v1.0"
+STUDENT_ID = "STUDENT_ID"  # TODO: replace with your own student ID
 
-# Instructor placeholder shown on the page in the student-ID position.
-# Replace this with a real student ID only in a student submission.
-STUDENT_ID = "Instructor"
+# TODO: replace with your own Hub repository (or set the MODEL_ID environment variable).
+MODEL_ID = os.environ.get("MODEL_ID", "YOUR-HF-USERNAME/isom5160-web-attack-distilbert")
 
-# PLACEHOLDER - fill this with the Hub repository id after a real upload.
-# Leave it blank (or leave the placeholder text) to use the local folder
-# produced by finetune.py. Do not invent a Hub repository id.
-HUB_MODEL_ID = ""
-
-LOCAL_MODEL_DIR = Path(__file__).resolve().parent / "fine_tuned_model"
-
-# Inputs longer than this many characters are rejected with a clear message.
 MAX_INPUT_CHARS = 4000
+MAX_TOKENS = 512  # DistilBERT's position limit; longer text is truncated by the tokenizer
+LOW_CONFIDENCE = 0.60
 
-# pipeline() settings required for Streamlit Community Cloud.
-PIPELINE_SETTINGS = {
-    "task": "text-classification",
-    "device": "cpu",
-    "model_kwargs": {"low_cpu_mem_usage": False},
-    "truncation": True,
+DISPLAY_NAMES = {
+    "payload": "Payload (likely attack)",
+    "benign": "Benign (likely normal)",
+}
+NEXT_STEPS = {
+    "payload": (
+        "Treat this request as suspicious: review it before allowing it through, "
+        "and check the source against your normal access rules."
+    ),
+    "benign": (
+        "No attack pattern was detected. This is not a guarantee that the request is safe; "
+        "keep the usual controls in place."
+    ),
 }
 
-EXAMPLE_INPUTS = {
-    "(type your own)": "",
-    "Query string with a quoted OR clause": "product_id=1' OR 1=1 --&sort=name",
-    "Path-like request fragment": "../../../../../../etc/passwd",
-    "Ordinary catalogue request": "GET /catalog/products?category=shoes&page=2 HTTP/1.1",
-}
-
-DISPLAY_LABELS = {
-    "payload": "payload",
-    "benign": "benign",
-    "LABEL_1": "payload",
-    "LABEL_0": "benign",
-    "1": "payload",
-    "0": "benign",
-}
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+LOGGER = logging.getLogger(__name__)
 
 
-def print_patch_number():
-    """Print the clearly labelled submission version to the command window.
+def get_hf_token() -> str | None:
+    """Return the Hugging Face token from Streamlit secrets or the environment.
 
-    Parameters
-    ----------
-    None
-
-    Returns
-    -------
-    None
+    On Streamlit Community Cloud the token must live in the app's secrets
+    (``HF_TOKEN = "hf_..."``), never in a public file.
     """
-    print(PATCH_NUMBER)
+    try:
+        token = st.secrets.get("HF_TOKEN")
+    except Exception:  # no secrets file configured (e.g. local run)
+        token = None
+    return token or os.environ.get("HF_TOKEN")
 
 
-def resolve_model_source(hub_model_id, local_model_dir):
-    """Choose the Hub id if one was filled in, otherwise a local folder.
-
-    Parameters
-    ----------
-    hub_model_id : str
-        Hub repository id, or a blank / placeholder string.
-    local_model_dir : Path
-        Folder written by the fine-tune script.
-
-    Returns
-    -------
-    dict
-        Keys 'source' (the value passed to pipeline) and 'origin'
-        ('hub' or 'local').
-
-    Raises
-    ------
-    FileNotFoundError
-        If no usable Hub id is set and the local folder is missing.
-    """
-    cleaned = (hub_model_id or "").strip()
-    placeholder_marks = ("placeholder", "[", "your-hf", "your_hf")
-    looks_like_placeholder = (not cleaned) or any(
-        mark in cleaned.lower() for mark in placeholder_marks
-    )
-    if not looks_like_placeholder:
-        return {"source": cleaned, "origin": "hub"}
-    if local_model_dir.is_dir() and (local_model_dir / "config.json").is_file():
-        return {"source": str(local_model_dir), "origin": "local"}
-    raise FileNotFoundError(
-        "No fine-tuned model is available. Run finetune.py to create the "
-        "local folder '{0}', or replace the Hub placeholder in app.py "
-        "with a real repository id after upload.".format(local_model_dir)
-    )
-
-
-@st.cache_resource
-def load_classifier(source):
-    """Load the fine-tuned classifier with the required CPU pipeline settings.
-
-    Parameters
-    ----------
-    source : str
-        Hub repository id or a local folder path.
-
-    Returns
-    -------
-    transformers.Pipeline
-        A text-classification pipeline bound to CPU.
-
-    Raises
-    ------
-    Exception
-        Any model-loading error is propagated to the caller, which
-        presents it in the page without crashing the app.
-    """
+def load_classifier(model_id: str) -> Any:
+    """Load the fine-tuned Hub model as a CPU text-classification pipeline."""
+    token = get_hf_token()
+    if not token and "/" in model_id and not os.path.isdir(model_id):
+        raise RuntimeError(
+            "HF_TOKEN is not configured. Add it to Streamlit secrets or the environment."
+        )
+    LOGGER.info("Loading model %s on CPU", model_id)
+    # Table 5 settings: CPU only, and low_cpu_mem_usage switched off for the free tier.
     return pipeline(
-        PIPELINE_SETTINGS["task"],
-        model=source,
-        device=PIPELINE_SETTINGS["device"],
-        model_kwargs=PIPELINE_SETTINGS["model_kwargs"],
-        truncation=PIPELINE_SETTINGS["truncation"],
+        "text-classification",
+        model=model_id,
+        token=token,
+        device="cpu",
+        model_kwargs={"low_cpu_mem_usage": False},
+        top_k=None,  # return every class score so the app can show both probabilities
+        truncation=True,
+        max_length=MAX_TOKENS,
     )
 
 
-def validate_input(text, max_chars):
-    """Check pasted text for empty and over-long input.
+@st.cache_resource(show_spinner="Loading the fine-tuned model ...")
+def cached_classifier(model_id: str) -> Any:
+    """Cache the pipeline so the model is loaded once per app session."""
+    return load_classifier(model_id)
+
+
+def classify_text(classifier: Any, raw_text: str) -> dict[str, Any]:
+    """Classify one piece of text and return a presentation-ready result.
 
     Parameters
     ----------
-    text : str
-        Raw text from the page.
-    max_chars : int
-        Maximum accepted length in characters.
+    classifier:
+        A Hugging Face text-classification pipeline.
+    raw_text:
+        Text pasted by the user; may be empty or longer than ``MAX_INPUT_CHARS``.
 
     Returns
     -------
     dict
-        'ok' is True when the text can be classified. When 'ok' is False,
-        'message' explains the problem to the user.
+        ``label``, ``display``, ``confidence``, ``scores`` (label -> probability),
+        ``truncated`` and ``characters``.
+
+    Raises
+    ------
+    ValueError
+        If the text is empty.
+    RuntimeError
+        If the model returns no scores.
     """
-    cleaned = (text or "").strip()
-    if not cleaned:
-        return {
-            "ok": False,
-            "message": (
-                "Please paste a request line, query string, URL path or "
-                "log entry before classifying."
-            ),
-            "text": "",
-        }
-    if len(cleaned) > max_chars:
-        return {
-            "ok": False,
-            "message": (
-                "This input is {0} characters long, which is over the "
-                "{1}-character limit. Please paste a shorter request or "
-                "log excerpt."
-            ).format(len(cleaned), max_chars),
-            "text": "",
-        }
-    return {"ok": True, "message": "", "text": cleaned}
+    text = raw_text.strip()
+    if not text:
+        raise ValueError("Enter a request line, query string, URL path or log entry first.")
+
+    truncated = len(text) > MAX_INPUT_CHARS
+    if truncated:
+        text = text[:MAX_INPUT_CHARS]
+
+    raw_scores = classifier(text)
+    if isinstance(raw_scores, dict):  # single-label pipeline output
+        raw_scores = [raw_scores]
+    elif raw_scores and isinstance(raw_scores[0], list):  # one input, all labels
+        raw_scores = raw_scores[0]
+
+    scores: dict[str, float] = {}
+    for item in raw_scores:
+        scores[str(item["label"]).strip().lower()] = float(item["score"])
+    if not scores:
+        raise RuntimeError("The model returned no label scores.")
+
+    top_label = max(scores, key=scores.get)
+    return {
+        "label": top_label,
+        "display": DISPLAY_NAMES.get(top_label, top_label.title()),
+        "confidence": scores[top_label],
+        "scores": scores,
+        "truncated": truncated,
+        "characters": len(text),
+    }
 
 
-def normalise_label(raw_label):
-    """Map a pipeline label to the assignment names payload or benign.
+def render_result(result: dict[str, Any]) -> None:
+    """Show the prediction, confidence and class probabilities to the user."""
+    label = result["label"]
+    confidence = result["confidence"]
 
-    Parameters
-    ----------
-    raw_label : str
-        Label string returned by the pipeline or model config.
+    if label == "payload":
+        st.error(f"**{result['display']}**")
+    else:
+        st.success(f"**{result['display']}**")
 
-    Returns
-    -------
-    str
-        'payload' or 'benign', or the original string if it cannot be mapped.
-    """
-    key = str(raw_label).strip()
-    if key in DISPLAY_LABELS:
-        return DISPLAY_LABELS[key]
-    lowered = key.lower()
-    if "payload" in lowered or "attack" in lowered or "threat" in lowered or "malicious" in lowered:
-        return "payload"
-    if "benign" in lowered or "safe" in lowered or "normal" in lowered:
-        return "benign"
-    return key
+    left, right = st.columns(2)
+    left.metric("Predicted label", result["display"].split(" (")[0])
+    right.metric("Confidence", f"{confidence:.1%}")
+    st.progress(min(max(confidence, 0.0), 1.0))
 
+    st.caption(
+        "Confidence is the model's score for the label shown. "
+        "A score near 50% means the model is unsure."
+    )
+    if confidence < LOW_CONFIDENCE:
+        st.warning("Low confidence — review this request manually before acting on the result.")
 
-def classify_text(classifier, text):
-    """Return a human-readable label and confidence percentage.
-
-    Parameters
-    ----------
-    classifier : transformers.Pipeline
-        Fine-tuned text-classification pipeline.
-    text : str
-        Validated request or log-like text.
-
-    Returns
-    -------
-    dict
-        Keys 'label' and 'confidence_pct' (a percentage in 0-100).
-    """
-    prediction = classifier(text)[0]
-    label = normalise_label(prediction["label"])
-    confidence_pct = float(prediction["score"]) * 100.0
-    return {"label": label, "confidence_pct": confidence_pct}
-
-
-def format_result(result):
-    """Build a short, human-readable result message.
-
-    Parameters
-    ----------
-    result : dict
-        Output of classify_text.
-
-    Returns
-    -------
-    str
-        One or two sentences a non-technical reader can act on.
-    """
-    return (
-        "Predicted label: {0}. Confidence: {1:.1f}%.".format(
-            result["label"], result["confidence_pct"]
+    if result["truncated"]:
+        st.warning(
+            f"The input was longer than {MAX_INPUT_CHARS:,} characters and was truncated "
+            "before classification."
         )
-    )
+
+    with st.expander("Class probabilities"):
+        rows = [
+            {"Label": DISPLAY_NAMES.get(name, name.title()), "Probability": f"{score:.1%}"}
+            for name, score in sorted(result["scores"].items(), key=lambda pair: -pair[1])
+        ]
+        st.table(rows)
+
+    st.markdown("**What to do next**")
+    st.write(NEXT_STEPS.get(label, "Review the result before acting on it."))
 
 
-def render_model_source(origin, source):
-    """Show where the loaded fine-tuned model came from.
+def main() -> None:
+    """Build the page and handle the user's input."""
+    print(f"[{PATCH}] ISOM5160 web-attack detector — student {STUDENT_ID} — model {MODEL_ID}")
 
-    Parameters
-    ----------
-    origin : str
-        'hub' or 'local', describing where the model was loaded from.
-    source : str
-        Hub id or local path actually used.
+    # --- 1) Page header: student ID, patch number and the teaching-prototype note ---
+    st.set_page_config(page_title="Web Attack Detector — ISOM5160", layout="centered")
 
-    Returns
-    -------
-    None
-    """
-    st.sidebar.caption("Model source ({0}): {1}".format(origin, source))
+    st.title("Web Attack Detector")
+    st.caption(f"ISOM5160 Homework 3 · Student ID: {STUDENT_ID} · {PATCH}")
+    st.info("Teaching prototype — not a production security control.")
 
+    with st.sidebar:
+        st.header("About")
+        st.write(
+            "This app classifies request or log-like text as a likely **attack payload** "
+            "or a **benign request**, using a transformer fine-tuned on "
+            "`YangYang-Research/web-attack-detection`."
+        )
+        st.write(f"**Model:** `{MODEL_ID}`")
+        st.write(f"**Patch:** {PATCH}")
+        st.write(f"**Student ID:** {STUDENT_ID}")
+        st.caption("Labels: 1 = payload, 0 = benign, as defined on the dataset card.")
 
-def main():
-    """Build the Streamlit page and handle classify requests.
-
-    Parameters
-    ----------
-    None
-
-    Returns
-    -------
-    None
-    """
-    print_patch_number()
-    st.set_page_config(page_title="Web-attack detection", layout="centered")
-    st.title("Web-attack detection from request or log-like text")
-    st.markdown("**Student ID:** {0}".format(STUDENT_ID))
-    st.caption("Instructor placeholder for the student ID required on the page.")
-    st.warning(
-        "This application is a teaching prototype, not a production security control."
-    )
-    st.write(
-        "Paste an HTTP request line, a query string, a URL path or a log "
-        "entry. The app returns a predicted label (payload or benign) and "
-        "a confidence score as a percentage."
-    )
-
-    example_key = st.selectbox("Example input", list(EXAMPLE_INPUTS.keys()))
-    default_text = EXAMPLE_INPUTS[example_key]
-    text = st.text_area("Request or log-like text", value=default_text, height=160)
-
-    st.sidebar.markdown("**Student ID:** {0}".format(STUDENT_ID))
-    st.sidebar.caption(
-        "The value above is an instructor placeholder, not a student ID."
-    )
-    st.sidebar.info(
-        "This application is a teaching prototype, not a production security control."
-    )
-
-    clicked = st.button("Classify", type="primary")
-    if not clicked:
-        return
-
-    checked = validate_input(text, MAX_INPUT_CHARS)
-    if not checked["ok"]:
-        st.error(checked["message"])
-        return
-
+    # --- 2) Load the fine-tuned model from the Hub (CPU, cached after the first load) ---
     try:
-        source_info = resolve_model_source(HUB_MODEL_ID, LOCAL_MODEL_DIR)
-        classifier = load_classifier(source_info["source"])
-    except FileNotFoundError as exc:
-        st.error(str(exc))
-        return
-    except Exception as exc:
+        classifier = cached_classifier(MODEL_ID)
+    except Exception as exc:  # model missing, token missing, network failure
+        LOGGER.exception("Model loading failed")
         st.error(
-            "The fine-tuned model could not be loaded. "
-            "Check that finetune.py has been run, or that the Hub "
-            "placeholder has been replaced with a real repository id. "
-            "Technical detail: {0}".format(exc)
+            "The fine-tuned model could not be loaded. Check that the Hub repository exists, "
+            "that MODEL_ID is correct, and that HF_TOKEN is set in Streamlit secrets."
         )
-        return
+        st.caption(f"Details: {type(exc).__name__}: {exc}")
+        st.stop()
 
-    render_model_source(source_info["origin"], source_info["source"])
+    # --- 3) Collect the text to classify ---
+    text = st.text_area(
+        "Paste a request line, query string, URL path or log entry",
+        height=180,
+        max_chars=MAX_INPUT_CHARS,
+        placeholder="GET /search?q=1%27+OR+%271%27%3D%271 HTTP/1.1",
+        help=f"Up to {MAX_INPUT_CHARS:,} characters. Longer input is truncated.",
+    )
 
-    try:
-        result = classify_text(classifier, checked["text"])
-    except Exception as exc:
-        st.error(
-            "Classification failed for this input. "
-            "Technical detail: {0}".format(exc)
-        )
-        return
+    # --- 4) Classify and show the label with its confidence ---
+    if st.button("Classify", type="primary"):
+        try:
+            result = classify_text(classifier, text)
+        except ValueError as exc:
+            st.warning(str(exc))
+        except Exception:
+            LOGGER.exception("Classification failed")
+            st.error("Classification failed. Please try again with a shorter or simpler input.")
+        else:
+            render_result(result)
 
-    st.subheader("Result")
-    st.success(format_result(result))
-    st.write("**Label:** {0}".format(result["label"]))
-    st.write("**Confidence:** {0:.1f}%".format(result["confidence_pct"]))
+    st.divider()
+    st.caption(
+        f"{PATCH} · Teaching prototype for ISOM5160 Homework 3 · "
+        "Results are indicative and must be reviewed by a human."
+    )
 
 
 if __name__ == "__main__":
