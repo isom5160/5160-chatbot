@@ -1,8 +1,10 @@
 # ISOM5160 Homework 3 — Streamlit app (Python 3.12, CPU only)
 #
 # IMPORTANT — the app must run on Python 3.12 in Streamlit Community Cloud:
-#   New app      -> "Advanced settings" -> Python version: 3.12
-#   Existing app -> "Manage app" -> Settings -> Python version: 3.12 -> Save
+#   Deploy screen -> "Advanced settings" -> Python version: 3.12 -> Save -> Deploy
+# Streamlit cannot change Python after deployment: an existing app built on
+# 3.13/3.14 must be DELETED and redeployed with 3.12 selected. Rebooting alone
+# keeps the old version. runtime.txt / .python-version files are ignored.
 # On Python 3.13/3.14 these pins cannot install (torch 2.3.1 has no wheels for
 # those versions), and the Cloud shows "Error installing requirements".
 #
